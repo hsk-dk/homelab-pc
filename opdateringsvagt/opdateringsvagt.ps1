@@ -1,15 +1,18 @@
-﻿# versjon: 1
+﻿# versjon: 2
 # Opdateringsvagt (hovedscript): sender en besked til ntfy, når Windows er bagud.
 # Signeret og hentet automatisk af starter.ps1. Ret her, kør signer.ps1, læg filerne på GitHub.
 #   -Test   vis kun resultatet, send ingenting
 param([switch]$Test)
 
 $Ntfy     = 'https://ntfy.useful.dk/homelab-info'   # virker også uden for huset
+$NtfyStatus = 'https://ntfy.useful.dk/homelab-pc'   # daglig status til portalen (ingen besked på telefonen)
 $MaxDage  = 40          # Windows udgiver rettelser en gang om måneden
 $MinGB    = 15
 $Mappe    = Join-Path $env:ProgramFiles 'Opdateringsvagt'   # kun administratorer kan skrive her
 $Stempel  = Join-Path $Mappe 'sidst-sendt.txt'
 $TokenFil = Join-Path $Mappe 'token.txt'          # kun SYSTEM og administratorer kan læse
+$StatusStempel = Join-Path $Mappe 'status-sendt.txt'
+$Versjon = [int]([regex]::Match((Get-Content $PSCommandPath -TotalCount 3 -Encoding UTF8 | Out-String), '(?m)^# versjon:\s*(\d+)').Groups[1].Value)
 
 function Send-Besked([string]$Titel, [string]$Tekst) {
     $hoved = @{ Title = $Titel; Priority = 'default'; Tags = 'windows' }
@@ -64,6 +67,37 @@ else { $oplysning += " Ventende: $($venter.Count)." }
 
 $tekst = (@($problemer) + $oplysning + @($venter | Select-Object -First 5 | ForEach-Object { "- $_" })) -join "`n"
 
+
+# Status til portalen: ét kort JSON-objekt, sendes højst hver 6. time, også når alt er i orden.
+# Portalen regner selv ud, om en pc er "ikke set". Fejl her må ikke stoppe resten.
+$status = [ordered]@{
+    v = 1
+    navn = $env:COMPUTERNAME
+    version = $Versjon
+    build = [int]$os.BuildNumber
+    sidstOpdateret = $(if ($sidste) { $sidste.InstalledOn.ToString('yyyy-MM-dd') } else { $null })
+    ventende = $(if ($null -eq $venter) { $null } else { $venter.Count })
+    ledigGB = $ledig
+    genstartPaakraevet = [bool]$genstart
+    oppetidDage = $oppe
+    problemer = @($problemer)
+}
+$statusJson = $status | ConvertTo-Json -Compress
+
+if ($Test) {
+    Write-Host 'STATUS TIL PORTALEN:'
+    Write-Host $statusJson
+}
+elseif (-not ((Test-Path $StatusStempel) -and ((Get-Date) - (Get-Item $StatusStempel).LastWriteTime).TotalHours -lt 6)) {
+    try {
+        $hoved = @{ Title = 'pc-status'; Priority = 'min'; Tags = 'pcstatus' }
+        if (Test-Path $TokenFil) { $hoved.Authorization = 'Bearer ' + (Get-Content $TokenFil -TotalCount 1).Trim() }
+        Invoke-RestMethod -Uri $NtfyStatus -Method Post -TimeoutSec 20 -ErrorAction Stop `
+            -Headers $hoved -ContentType 'text/plain; charset=utf-8' `
+            -Body ([Text.Encoding]::UTF8.GetBytes($statusJson)) | Out-Null
+        Set-Content $StatusStempel (Get-Date -Format o)
+    } catch { }
+}
 if ($Test) {
     Write-Host $(if ($problemer) { 'VILLE SENDE:' } else { 'Alt i orden, ville ikke sende:' })
     Write-Host $tekst
